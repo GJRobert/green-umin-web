@@ -1,8 +1,7 @@
-// 綠光與流求 Web 共筆 - 前端邏輯
-const SUPABASE_URL = "https://qofxozylnbgkfhcxikdp.supabase.co";
-const SUPABASE_KEY = "sb_publishable_O8HGoBrik2nrccdap3IeRg_H6o5v7yj";
+// 綠光與流求 Web 共筆 - 前端邏輯（Cloudflare Workers + D1 輕量輪詢版）
+const API_BASE = ""; // 同源 Worker API；本機開發時可依需要覆寫
+const POLL_INTERVAL_MS = 60000; // 前景分頁每 60 秒輕量輪詢 /api/meta，保護共用 D1 額度
 
-let supabaseClient = null;
 let currentFile = "6.md";
 let localDirHandle = null;
 let localFallbackFiles = new Map(); // 支援 Zen / Firefox 資料夾讀取比對
@@ -10,9 +9,14 @@ let latestCloudContent = "";
 let previousCloudContent = "";
 let latestCloudAuthor = "";
 let latestCloudUpdatedAt = "";
+let latestCloudSha256 = "";
 let currentDiffMode = "smart"; // 'smart' | 'rounds' | 'tail'
+let diffSideBySide = true; // 預設開啟左右並排對照
 let roundEditMode = "append_current"; // 'append_current' (補充當前回合) | 'new_next' (開啟下一回合)
 let autoWriteLocal = false;
+let pollTimer = null;
+let lastMetaCheckAt = 0;
+const knownOtherHashes = new Map();
 
 // 初始化 Markdown-it
 const md = window.markdownit({
@@ -83,23 +87,23 @@ window.addEventListener("DOMContentLoaded", async () => {
   if (authorRoleSelect && savedRole) {
     authorRoleSelect.value = savedRole;
   }
-  initSupabase();
+  initCloudSync();
   setupEventListeners();
   await refreshChapterListFromCloud(true);
 });
 
-// 從 Supabase 動態載入所有主線章節清單（例如新增 6.md, 7.md 時自動抓取並將最新章節排第一）
+// 從 Cloudflare D1 動態載入所有主線章節清單（例如新增 6.md, 7.md 時自動抓取並將最新章節排第一）
 async function refreshChapterListFromCloud(loadNewest = false) {
-  if (!supabaseClient) {
-    loadDocument(currentFile);
-    return;
-  }
   try {
-    const { data } = await supabaseClient
-      .from("green_umin_drafts")
-      .select("id");
-    if (data && data.length > 0) {
-      const chapters = data
+    const res = await apiFetch("/api/meta");
+    const files = (res && res.files) || [];
+    files.forEach((f) => {
+      if (f && f.id && f.content_hash) {
+        knownOtherHashes.set(f.id, f.content_hash);
+      }
+    });
+    if (files.length > 0) {
+      const chapters = files
         .map((r) => r.id)
         .filter((id) => /^\d+\.md$/.test(id))
         .sort((a, b) => parseInt(b, 10) - parseInt(a, 10));
@@ -236,83 +240,153 @@ async function ensureAlertFileLoaded() {
   }
 }
 
-// 1. 初始化 Supabase 與即時廣播
-function initSupabase() {
-  try {
-    if (window.supabase) {
-      supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-      badge.textContent = "已連線";
-      badge.className = "badge badge-connected";
+// 伺服器端一致的正規化 SHA-256 雜湊計算
+async function computeSha256(text) {
+  const norm = String(text || "").replace(/\r\n/g, "\n").trim();
+  const data = new TextEncoder().encode(norm);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
 
-      // 訂閱資料表變更
-      supabaseClient
-        .channel("realtime-drafts")
-        .on(
-          "postgres_changes",
-          { event: "*", schema: "public", table: "green_umin_drafts" },
-          (payload) => {
-            handleRealtimeEvent(payload);
+// 統一 API 呼叫（含 ROOM_SECRET 驗證重試）
+async function apiFetch(path, options = {}, retryCount = 0) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  const secret = localStorage.getItem("green_umin_room_secret");
+  if (secret) {
+    headers["X-Room-Secret"] = secret;
+  }
+  const resp = await fetch(`${API_BASE}${path}`, Object.assign({}, options, { headers }));
+  if (resp.status === 401 && retryCount === 0) {
+    const input = window.prompt("此共筆空間已啟用存取密碼，請輸入 ROOM_SECRET：");
+    if (input !== null) {
+      localStorage.setItem("green_umin_room_secret", input.trim());
+      return apiFetch(path, options, retryCount + 1);
+    }
+  }
+  const text = await resp.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!resp.ok) {
+    const errMsg = (json && json.error) || `HTTP ${resp.status}`;
+    const err = new Error(errMsg);
+    err.status = resp.status;
+    err.data = json;
+    throw err;
+  }
+  return json;
+}
+
+// 1. 初始化輕量前景輪詢同步（取代 Supabase Realtime WebSocket）
+function initCloudSync() {
+  badge.textContent = "D1 輕量同步 (60s)";
+  badge.className = "badge badge-connected";
+
+  const btnCheckCloud = document.getElementById("btn-check-cloud");
+  if (btnCheckCloud) {
+    btnCheckCloud.addEventListener("click", async () => {
+      btnCheckCloud.disabled = true;
+      btnCheckCloud.textContent = "檢查中...";
+      try {
+        await pollCloudMeta(true);
+      } finally {
+        btnCheckCloud.disabled = false;
+        btnCheckCloud.textContent = "🔄 檢查更新";
+      }
+    });
+  }
+
+  pollTimer = setInterval(() => {
+    if (document.visibilityState === "visible") {
+      pollCloudMeta(false);
+    }
+  }, POLL_INTERVAL_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastMetaCheckAt > 15000) {
+      pollCloudMeta(false);
+    }
+  });
+}
+
+// 輕量輪詢 /api/meta（僅 ~1.5 KB），只在 content_hash 變動時才抓單篇全文
+async function pollCloudMeta(manual = false) {
+  lastMetaCheckAt = Date.now();
+  try {
+    const res = await apiFetch("/api/meta");
+    const files = (res && res.files) || [];
+    badge.textContent = "D1 輕量同步 (60s)";
+    badge.className = "badge badge-connected";
+
+    // 若出現新主線章節（如 7.md），更新左側選單
+    const newChapters = files
+      .map((r) => r.id)
+      .filter((id) => /^\d+\.md$/.test(id))
+      .sort((a, b) => parseInt(b, 10) - parseInt(a, 10));
+    if (chapterList && newChapters.some((ch) => !chapterList.querySelector(`li[data-file="${ch}"]`))) {
+      chapterList.innerHTML = newChapters
+        .map((ch) => {
+          const num = parseInt(ch, 10);
+          const activeCls = ch === currentFile ? ' class="active"' : "";
+          return `<li data-file="${ch}"${activeCls}>第 ${num} 章 (${ch})</li>`;
+        })
+        .join("");
+    }
+
+    for (const meta of files) {
+      if (!meta || !meta.id) continue;
+      if (meta.id === currentFile) {
+        if (meta.content_hash && meta.content_hash !== latestCloudSha256) {
+          await handleCurrentFileCloudUpdate(meta);
+        } else if (manual && cloudMetaStatus && latestCloudContent) {
+          cloudMetaStatus.textContent = `☁️ 雲端最新：${meta.author || latestCloudAuthor} (${formatLocalTime(meta.updated_at || latestCloudUpdatedAt)}) · 共 ${latestCloudContent.length.toLocaleString()} 字`;
+        }
+        knownOtherHashes.set(meta.id, meta.content_hash || "");
+      } else {
+        const prevHash = knownOtherHashes.get(meta.id);
+        if (meta.content_hash && prevHash !== undefined && meta.content_hash !== prevHash) {
+          if (meta.author && meta.author !== getCurrentAuthor() && meta.author !== "本機同步") {
+            triggerCloudAlert({
+              filename: meta.id,
+              author: meta.author,
+              updatedAt: meta.updated_at || new Date().toISOString(),
+              isRealtime: true,
+              summaryText: `點「檢視最新編輯」自動切換至 ${meta.id}`
+            });
           }
-        )
-        .subscribe((status) => {
-          if (status === "SUBSCRIBED") {
-            badge.textContent = "即時監聽中";
-          }
-        });
+        }
+        knownOtherHashes.set(meta.id, meta.content_hash || "");
+      }
     }
   } catch (err) {
-    console.error("Supabase 初始化失敗：", err);
+    console.warn("輕量輪詢失敗：", err);
     badge.textContent = "連線異常";
     badge.className = "badge badge-disconnected";
   }
 }
 
-// 處理 Realtime 收到新資料
-async function handleRealtimeEvent(payload) {
-  const row = payload.new;
-  if (!row) return;
+// 當目前檢視檔案在雲端的 content_hash 變動時，按需抓回單篇全文
+async function handleCurrentFileCloudUpdate(meta) {
+  const row = await apiFetch(`/api/draft?id=${encodeURIComponent(currentFile)}`);
+  if (!row || typeof row.content !== "string") return;
 
-  // 若是新建立的主線章節（例如拆檔 6.md, 7.md），自動重新載入左側章節列表
-  if (/^\d+\.md$/.test(row.id) && chapterList && !chapterList.querySelector(`li[data-file="${row.id}"]`)) {
-    await refreshChapterListFromCloud(false);
-  }
-
-  const incomingContent = row.content || "";
-  const oldRecordContent = payload.old && typeof payload.old.content === "string" ? payload.old.content : null;
-  const isSameAsOldRecord = oldRecordContent !== null && contentHash(oldRecordContent) === contentHash(incomingContent);
-  const isSameAsSeen = getSeenHash(row.id) === contentHash(incomingContent);
-
-  // 若更新的是其他章節
-  if (row.id !== currentFile) {
-    if (row.author === getCurrentAuthor() || row.author === "本機同步") {
-      markSeen(row.id, incomingContent);
-      return;
-    }
-    // 只有當內容真的有變（且本機尚未看過相同內容）時才跳出橫幅提醒
-    if (row.author && !isSameAsOldRecord && !isSameAsSeen) {
-      const latestRound = extractLatestRounds(incomingContent, 1)[0];
-      triggerCloudAlert({
-        filename: row.id,
-        author: row.author,
-        updatedAt: row.updated_at || new Date().toISOString(),
-        isRealtime: true,
-        summaryText: latestRound
-          ? `最新段落：${latestRound.heading}（點「檢視最新編輯」自動切換至 ${row.id}）`
-          : `點「檢視最新編輯」自動切換至 ${row.id}`,
-        content: incomingContent
-      });
-    }
-    return;
-  }
-
+  const incomingContent = row.content;
+  const isSameAsSeen = getSeenHash(currentFile) === contentHash(incomingContent);
   const isSameAsCurrentMemory = latestCloudContent && contentHash(latestCloudContent) === contentHash(incomingContent);
   const oldLen = latestCloudContent ? latestCloudContent.length : 0;
+
   if (!isSameAsCurrentMemory) {
-    previousCloudContent = oldRecordContent !== null ? oldRecordContent : latestCloudContent;
+    previousCloudContent = latestCloudContent;
   }
   latestCloudContent = incomingContent;
-  latestCloudAuthor = row.author || "義捷";
-  latestCloudUpdatedAt = row.updated_at || new Date().toISOString();
+  latestCloudAuthor = row.author || meta.author || "共筆者";
+  latestCloudUpdatedAt = row.updated_at || meta.updated_at || new Date().toISOString();
+  latestCloudSha256 = row.content_hash || meta.content_hash || (await computeSha256(incomingContent));
 
   const diffChars = latestCloudContent.length - oldLen;
   const diffSign = diffChars >= 0 ? `+${diffChars}` : `${diffChars}`;
@@ -321,18 +395,13 @@ async function handleRealtimeEvent(payload) {
     cloudMetaStatus.textContent = `☁️ 雲端最新：${latestCloudAuthor} (${formatLocalTime(latestCloudUpdatedAt)}) · 共 ${latestCloudContent.length.toLocaleString()} 字`;
   }
 
-  // 即時更新全篇閱讀畫面
   renderContent(latestCloudContent);
-
-  // 更新管理端 Diff 視圖（直擊最新回合與變更）
   await updateDiffView();
   btnWriteVault.disabled = !localDirHandle;
 
-  // 若是自己送出或「本機同步」，或內容與上次已讀／送出完全一致（僅時間戳改變），直接記錄已讀、不跳假警報！
   if (
     latestCloudAuthor === getCurrentAuthor() ||
     latestCloudAuthor === "本機同步" ||
-    isSameAsOldRecord ||
     isSameAsSeen ||
     isSameAsCurrentMemory
   ) {
@@ -350,9 +419,8 @@ async function handleRealtimeEvent(payload) {
     });
   }
 
-  // 如果管理者開啟了「自動寫入」，且已授權本地目錄，直接落盤
   if (autoWriteLocal && localDirHandle) {
-    await writeToLocalVault(currentFile, row.content);
+    await writeToLocalVault(currentFile, incomingContent);
   }
 }
 
@@ -368,63 +436,55 @@ async function loadDocument(filename, options = {}) {
 
   draftStatusDisplay.textContent = "";
 
-  // 從 Supabase 取得最新草稿（含 author 與 updated_at）
-  if (supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from("green_umin_drafts")
-        .select("content, author, updated_at")
-        .eq("id", filename)
-        .single();
+  try {
+    const data = await apiFetch(`/api/draft?id=${encodeURIComponent(filename)}`);
+    if (data && typeof data.content === "string") {
+      latestCloudContent = data.content;
+      latestCloudAuthor = data.author || "未知";
+      latestCloudUpdatedAt = data.updated_at || "";
+      latestCloudSha256 = data.content_hash || (await computeSha256(data.content));
+      knownOtherHashes.set(filename, latestCloudSha256);
 
-      if (data && data.content) {
-        latestCloudContent = data.content;
-        latestCloudAuthor = data.author || "未知";
-        latestCloudUpdatedAt = data.updated_at || "";
-
-        if (cloudMetaStatus) {
-          cloudMetaStatus.textContent = `☁️ 雲端最新：${latestCloudAuthor} (${formatLocalTime(latestCloudUpdatedAt)}) · 共 ${latestCloudContent.length.toLocaleString()} 字`;
-        }
-
-        renderContent(data.content);
-
-        // 同步更新管理端 Diff 檢視器（確保隨時打開都能看到最新回合與檔尾差異）
-        await updateDiffView();
-
-        // 以內容雜湊比對是否為尚未看過的新進度（若內容相同、僅時間戳不同，則不彈假警報）
-        const currentHash = contentHash(latestCloudContent);
-        const seenHash = getSeenHash(filename);
-        const lastAck = localStorage.getItem("ack_cloud_" + filename);
-        const latestRound = extractLatestRounds(latestCloudContent, 1)[0];
-
-        if (options.skipAlertCheck) {
-          markSeen(filename, latestCloudContent);
-        } else if (seenHash === currentHash) {
-          // 內容與本機上次看過／送出的完全相同，靜默略過
-        } else if (
-          latestCloudAuthor === getCurrentAuthor() ||
-          latestCloudAuthor === "本機同步" ||
-          (lastAck && lastAck === latestCloudUpdatedAt)
-        ) {
-          markSeen(filename, latestCloudContent);
-        } else if (latestCloudUpdatedAt) {
-          triggerCloudAlert({
-            filename,
-            author: latestCloudAuthor,
-            updatedAt: latestCloudUpdatedAt,
-            isRealtime: false,
-            summaryText: latestRound ? `最新段落：${latestRound.heading}` : "",
-            content: latestCloudContent
-          });
-        }
-        return;
+      if (cloudMetaStatus) {
+        cloudMetaStatus.textContent = `☁️ 雲端最新：${latestCloudAuthor} (${formatLocalTime(latestCloudUpdatedAt)}) · 共 ${latestCloudContent.length.toLocaleString()} 字`;
       }
-    } catch (e) {
-      console.warn("尚未有該檔雲端草稿：", e);
+
+      renderContent(data.content);
+      await updateDiffView();
+
+      const currentHash = contentHash(latestCloudContent);
+      const seenHash = getSeenHash(filename);
+      const lastAck = localStorage.getItem("ack_cloud_" + filename);
+      const latestRound = extractLatestRounds(latestCloudContent, 1)[0];
+
+      if (options.skipAlertCheck) {
+        markSeen(filename, latestCloudContent);
+      } else if (seenHash === currentHash) {
+        // 內容與本機上次看過／送出的完全相同，靜默略過
+      } else if (
+        latestCloudAuthor === getCurrentAuthor() ||
+        latestCloudAuthor === "本機同步" ||
+        (lastAck && lastAck === latestCloudUpdatedAt)
+      ) {
+        markSeen(filename, latestCloudContent);
+      } else if (latestCloudUpdatedAt) {
+        triggerCloudAlert({
+          filename,
+          author: latestCloudAuthor,
+          updatedAt: latestCloudUpdatedAt,
+          isRealtime: false,
+          summaryText: latestRound ? `最新段落：${latestRound.heading}` : "",
+          content: latestCloudContent
+        });
+      }
+      return;
     }
+  } catch (e) {
+    console.warn("尚未有該檔雲端草稿：", e);
   }
 
-  // 若無雲端資料，以預設或本地草稿呈現
+  latestCloudContent = "";
+  latestCloudSha256 = "";
   renderContent(`# ${filename}\n\n（尚無文字或初次載入）`);
 }
 
@@ -660,7 +720,6 @@ function setupEventListeners() {
     btnSubmitRound.addEventListener("click", async () => {
       const newRoundText = newRoundTextarea.value.trim();
       if (!newRoundText) return alert("內容不可為空！");
-      if (!supabaseClient) return alert("Supabase 尚未連線！");
 
       const authorName = getCurrentAuthor();
       let modeDesc = "附加全新回合";
@@ -678,12 +737,12 @@ function setupEventListeners() {
       try {
         let baseContent = latestCloudContent;
         if (!baseContent) {
-          const { data } = await supabaseClient
-            .from("green_umin_drafts")
-            .select("content")
-            .eq("id", currentFile)
-            .single();
-          baseContent = data && data.content ? data.content : "";
+          try {
+            const data = await apiFetch(`/api/draft?id=${encodeURIComponent(currentFile)}`);
+            baseContent = data && data.content ? data.content : "";
+          } catch {
+            baseContent = "";
+          }
         }
 
         let mergedContent = "";
@@ -703,16 +762,30 @@ function setupEventListeners() {
         }
 
         const nowIso = new Date().toISOString();
-        const { error } = await supabaseClient
-          .from("green_umin_drafts")
-          .upsert({
-            id: currentFile,
-            content: mergedContent,
-            author: authorName,
-            updated_at: nowIso
+        let saved;
+        try {
+          saved = await apiFetch("/api/draft", {
+            method: "POST",
+            body: JSON.stringify({
+              id: currentFile,
+              content: mergedContent,
+              author: authorName,
+              updated_at: nowIso,
+              base_hash: latestCloudSha256 || ""
+            })
           });
-
-        if (error) throw error;
+        } catch (err) {
+          if (err && err.status === 409 && err.data) {
+            const cAuthor = err.data.cloud_author || "共筆者";
+            const cTime = formatLocalTime(err.data.cloud_updated_at);
+            alert(
+              `⚠️ 偵測到版本衝突！\n在您編輯期間，雲端《${currentFile}》已被「${cAuthor}」於 ${cTime} 更新。\n\n系統已保留您編輯區內的草稿，並先為您重新載入雲端最新版，請確認後再送出！`
+            );
+            await loadDocument(currentFile, { skipAlertCheck: true });
+            return;
+          }
+          throw err;
+        }
 
         const successDesc = roundEditMode === "note_edit" ? `成功更新《${currentFile}》至雲端！` : `成功送出至雲端！`;
         alert(`🎉 已以「${authorName}」身分${successDesc}`);
@@ -722,6 +795,8 @@ function setupEventListeners() {
         latestCloudContent = mergedContent;
         latestCloudAuthor = authorName;
         latestCloudUpdatedAt = nowIso;
+        latestCloudSha256 = (saved && saved.content_hash) || (await computeSha256(mergedContent));
+        knownOtherHashes.set(currentFile, latestCloudSha256);
         renderContent(mergedContent);
 
         closeNewRoundSide();
@@ -888,25 +963,23 @@ function setupEventListeners() {
     });
   }
 
-  // 一鍵推送本機所有 Markdown 至雲端（智慧差異上傳：只上傳內容真正有變的檔案，避免刷動時間戳觸發假通知！）
+  // 一鍵推送本機所有 Markdown 至雲端（智慧差異上傳：只比對 /api/meta 的 SHA-256，免拉全文！）
   if (btnSyncAllLocal) {
     btnSyncAllLocal.addEventListener("click", async () => {
       if (!localDirHandle && localFallbackFiles.size === 0) return alert("請先選擇本機資料夾！");
-      if (!supabaseClient) return alert("Supabase 尚未連線！");
-      if (!confirm("確定要將本機有變更的 .md 檔案推送到雲端 Supabase 嗎？（內容完全未變的檔案將自動跳過）")) return;
+      if (!confirm("確定要將本機有變更的 .md 檔案推送到 Cloudflare D1 雲端嗎？（內容完全未變的檔案將自動跳過）")) return;
 
       btnSyncAllLocal.disabled = true;
       syncAllStatus.textContent = "比對雲端差異並同步中...";
 
       try {
-        // 先撈取雲端現有各檔的內容雜湊，只推送有差異的檔案
-        const { data: cloudRows } = await supabaseClient
-          .from("green_umin_drafts")
-          .select("id, content");
-        const cloudHashMap = new Map();
-        if (cloudRows) {
-          cloudRows.forEach((r) => cloudHashMap.set(r.id, contentHash(r.content || "")));
-        }
+        // 先撈取雲端現有各檔的 metadata（僅 ~1.5 KB），只推送 SHA-256 有差異的檔案
+        const metaRes = await apiFetch("/api/meta");
+        const cloudRows = (metaRes && metaRes.files) || [];
+        const cloudMetaMap = new Map();
+        cloudRows.forEach((r) => {
+          if (r && r.id) cloudMetaMap.set(r.id, r);
+        });
 
         const localEntries = [];
         if (localDirHandle) {
@@ -914,37 +987,67 @@ function setupEventListeners() {
             if (entry.kind === "file" && entry.name.endsWith(".md")) {
               const file = await entry.getFile();
               const text = await file.text();
-              localEntries.push([entry.name, text]);
+              localEntries.push({ name: entry.name, text, mtimeMs: file.lastModified || 0 });
             }
           }
         } else {
           for (const [name, text] of localFallbackFiles.entries()) {
-            localEntries.push([name, text]);
+            localEntries.push({ name, text, mtimeMs: 0 });
           }
         }
 
         let updatedCount = 0;
         let skippedCount = 0;
+        let conflictSkipped = 0;
         const authorName = getCurrentAuthor();
-        for (const [name, text] of localEntries) {
-          const localHash = contentHash(text);
-          if (cloudHashMap.get(name) === localHash) {
+        for (const { name, text, mtimeMs } of localEntries) {
+          const localHash = await computeSha256(text);
+          const cloudMeta = cloudMetaMap.get(name);
+          const cloudHash = cloudMeta ? cloudMeta.content_hash || "" : "";
+          if (cloudHash === localHash) {
             skippedCount++;
             markSeen(name, text);
             continue;
           }
-          await supabaseClient.from("green_umin_drafts").upsert({
-            id: name,
-            content: text,
-            author: authorName,
-            updated_at: new Date().toISOString()
+
+          let forceOverwrite = false;
+          if (cloudMeta && cloudMeta.updated_at) {
+            const cloudMs = Date.parse(cloudMeta.updated_at);
+            const isCloudNewer = mtimeMs > 0 && !Number.isNaN(cloudMs) && cloudMs > mtimeMs + 2000;
+            const isOtherAuthor = cloudMeta.author && cloudMeta.author !== authorName && cloudMeta.author !== "本機同步";
+            if (isCloudNewer || isOtherAuthor) {
+              const ok = confirm(
+                `⚠️ 衝突提醒：《${name}》雲端版本由「${cloudMeta.author || "共筆者"}」於 ${formatLocalTime(cloudMeta.updated_at)} 更新${isCloudNewer ? "（時間較本機新）" : ""}。\n\n按「確定」將以本機檔案強制覆蓋雲端；按「取消」則跳過此檔。`
+              );
+              if (!ok) {
+                conflictSkipped++;
+                continue;
+              }
+              forceOverwrite = true;
+            }
+          }
+
+          await apiFetch("/api/draft", {
+            method: "POST",
+            body: JSON.stringify({
+              id: name,
+              content: text,
+              author: authorName,
+              updated_at: new Date().toISOString(),
+              base_hash: cloudHash,
+              force: forceOverwrite
+            })
           });
+          knownOtherHashes.set(name, localHash);
+          if (name === currentFile) {
+            latestCloudSha256 = localHash;
+          }
           markSeen(name, text);
           updatedCount++;
         }
 
-        syncAllStatus.textContent = `同步完成：更新 ${updatedCount} 個有變更的檔案（略過 ${skippedCount} 個未變更檔）！`;
-        alert(`同步完成！\n・實際更新上傳：${updatedCount} 個檔案\n・內容相同自動略過：${skippedCount} 個檔案`);
+        syncAllStatus.textContent = `同步完成：更新 ${updatedCount} 檔（略過相同 ${skippedCount} 檔${conflictSkipped ? `，衝突略過 ${conflictSkipped} 檔` : ""}）！`;
+        alert(`同步完成！\n・實際更新上傳：${updatedCount} 個檔案\n・內容相同自動略過：${skippedCount} 個檔案${conflictSkipped ? `\n・衝突未覆蓋略過：${conflictSkipped} 個檔案` : ""}`);
         await refreshChapterListFromCloud(false);
       } catch (e) {
         console.error("全量同步失敗：", e);
@@ -966,6 +1069,16 @@ function setupEventListeners() {
   autoWriteToggle.addEventListener("change", (e) => {
     autoWriteLocal = e.target.checked;
   });
+
+  const btnDiffLayout = document.getElementById("btn-diff-layout");
+  if (btnDiffLayout) {
+    btnDiffLayout.addEventListener("click", () => {
+      diffSideBySide = !diffSideBySide;
+      btnDiffLayout.textContent = diffSideBySide ? "⚖️ 左右並排：開" : "📄 單欄合併";
+      btnDiffLayout.classList.toggle("btn-active", diffSideBySide);
+      updateDiffView();
+    });
+  }
 }
 
 function updateDiffTabButtons() {
@@ -1025,10 +1138,10 @@ async function getLocalFileText(filename) {
   return null;
 }
 
-// 計算高速行級別 Diff HTML（專注變動區塊與檔案尾端新回合）
-function computeLineDiffHtml(oldText, newText, contextLines = 5) {
-  const oldLines = oldText.split("\n");
-  const newLines = newText.split("\n");
+// Myers 演算法計算真實逐行 Diff（跳過前後相同區塊，僅針對中間差異計算最短編輯路徑）
+function myersDiffLines(oldText, newText) {
+  const oldLines = String(oldText || "").replace(/\r\n/g, "\n").split("\n");
+  const newLines = String(newText || "").replace(/\r\n/g, "\n").split("\n");
 
   let prefix = 0;
   const minLen = Math.min(oldLines.length, newLines.length);
@@ -1044,45 +1157,224 @@ function computeLineDiffHtml(oldText, newText, contextLines = 5) {
     suffix++;
   }
 
-  const oldChanged = oldLines.slice(prefix, oldLines.length - suffix);
-  const newChanged = newLines.slice(prefix, newLines.length - suffix);
+  const a = oldLines.slice(prefix, oldLines.length - suffix);
+  const b = newLines.slice(prefix, newLines.length - suffix);
+  const N = a.length;
+  const M = b.length;
 
-  if (oldChanged.length === 0 && newChanged.length === 0) {
+  const ops = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ type: "ctx", oldLineNo: i + 1, newLineNo: i + 1, text: oldLines[i] });
+  }
+
+  if (N > 0 || M > 0) {
+    const maxD = Math.min(N + M, 1200);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d++) {
+      trace.push(v.slice());
+      for (let k = -d; k <= d; k += 2) {
+        let x;
+        if (k === -d || (k !== d && v[k - 1 + offset] < v[k + 1 + offset])) {
+          x = v[k + 1 + offset];
+        } else {
+          x = v[k - 1 + offset] + 1;
+        }
+        let y = x - k;
+        while (x < N && y < M && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        v[k + offset] = x;
+        if (x >= N && y >= M) {
+          foundD = d;
+          break;
+        }
+      }
+      if (foundD !== -1) break;
+    }
+
+    if (foundD === -1) {
+      // 若單次改動超過 1200 行，退回整段比對以維持瀏覽器流暢
+      for (let i = 0; i < N; i++) {
+        ops.push({ type: "del", oldLineNo: prefix + i + 1, newLineNo: null, text: a[i] });
+      }
+      for (let j = 0; j < M; j++) {
+        ops.push({ type: "add", oldLineNo: null, newLineNo: prefix + j + 1, text: b[j] });
+      }
+    } else {
+      const midOps = [];
+      let x = N;
+      let y = M;
+      for (let d = foundD; d > 0; d--) {
+        const prevV = trace[d];
+        const k = x - y;
+        const prevK =
+          k === -d || (k !== d && prevV[k - 1 + offset] < prevV[k + 1 + offset]) ? k + 1 : k - 1;
+        const prevX = prevV[prevK + offset];
+        const prevY = prevX - prevK;
+
+        while (x > prevX && y > prevY) {
+          midOps.push({ type: "ctx", oldLineNo: prefix + x, newLineNo: prefix + y, text: a[x - 1] });
+          x--;
+          y--;
+        }
+        if (x > prevX) {
+          midOps.push({ type: "del", oldLineNo: prefix + x, newLineNo: null, text: a[x - 1] });
+          x--;
+        } else if (y > prevY) {
+          midOps.push({ type: "add", oldLineNo: null, newLineNo: prefix + y, text: b[y - 1] });
+          y--;
+        }
+      }
+      while (x > 0 && y > 0) {
+        midOps.push({ type: "ctx", oldLineNo: prefix + x, newLineNo: prefix + y, text: a[x - 1] });
+        x--;
+        y--;
+      }
+      midOps.reverse();
+      ops.push(...midOps);
+    }
+  }
+
+  for (let i = 0; i < suffix; i++) {
+    const oldIdx = oldLines.length - suffix + i;
+    const newIdx = newLines.length - suffix + i;
+    ops.push({ type: "ctx", oldLineNo: oldIdx + 1, newLineNo: newIdx + 1, text: oldLines[oldIdx] });
+  }
+
+  return ops;
+}
+
+// 將逐行 ops 依前後文裁切成獨立 Hunk（相鄰或重疊自動合併）
+function buildDiffHunks(ops, contextLines = 4) {
+  const changeIndices = [];
+  ops.forEach((op, idx) => {
+    if (op.type !== "ctx") changeIndices.push(idx);
+  });
+  if (changeIndices.length === 0) return [];
+
+  const ranges = [];
+  for (const idx of changeIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    if (ranges.length > 0 && start <= ranges[ranges.length - 1].end + 1) {
+      ranges[ranges.length - 1].end = end;
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  return ranges.map((r) => {
+    const slice = ops.slice(r.start, r.end + 1);
+    let added = 0;
+    let deleted = 0;
+    slice.forEach((op) => {
+      if (op.type === "add") added++;
+      if (op.type === "del") deleted++;
+    });
+    const firstOld = slice.find((op) => op.oldLineNo !== null)?.oldLineNo || 1;
+    const firstNew = slice.find((op) => op.newLineNo !== null)?.newLineNo || 1;
+    return { firstOld, firstNew, added, deleted, ops: slice };
+  });
+}
+
+// 計算高速行級別 Diff HTML（支援左右並排 Side-by-Side 與單欄合併 Unified）
+function computeLineDiffHtml(oldText, newText, contextLines = 4, sideBySide = diffSideBySide) {
+  const ops = myersDiffLines(oldText, newText);
+  const hunks = buildDiffHunks(ops, contextLines);
+
+  if (hunks.length === 0) {
     return { hasDiff: false, addedCount: 0, deletedCount: 0, html: "" };
   }
 
-  const ctxStart = Math.max(0, prefix - contextLines);
-  const beforeCtx = newLines.slice(ctxStart, prefix);
-  const afterCtxStart = newLines.length - suffix;
-  const afterCtx = newLines.slice(afterCtxStart, Math.min(newLines.length, afterCtxStart + contextLines));
-
-  let htmlParts = [];
-  htmlParts.push(
-    `<span class="diff-hunk-header">@@ 第 ${prefix + 1} 行起（刪減 ${oldChanged.length} 行 ／ 新增 ${newChanged.length} 行）@@</span>`
-  );
-
-  beforeCtx.forEach((line) => {
-    htmlParts.push(`<span class="diff-line-ctx">  ${escapeHtml(line)}</span>`);
+  let addedCount = 0;
+  let deletedCount = 0;
+  hunks.forEach((h) => {
+    addedCount += h.added;
+    deletedCount += h.deleted;
   });
 
-  oldChanged.forEach((line) => {
-    htmlParts.push(`<span class="diff-line-del">- ${escapeHtml(line)}</span>`);
-  });
+  if (!sideBySide) {
+    const htmlParts = [];
+    for (const h of hunks) {
+      htmlParts.push(
+        `<span class="diff-hunk-header">@@ 舊第 ${h.firstOld} 行 ／ 新第 ${h.firstNew} 行起（刪減 ${h.deleted} 行 ／ 新增 ${h.added} 行）@@</span>`
+      );
+      for (const op of h.ops) {
+        if (op.type === "ctx") {
+          htmlParts.push(`<span class="diff-line-ctx">  ${escapeHtml(op.text)}</span>`);
+        } else if (op.type === "del") {
+          htmlParts.push(`<span class="diff-line-del">- ${escapeHtml(op.text)}</span>`);
+        } else {
+          htmlParts.push(`<span class="diff-line-add">+ ${escapeHtml(op.text)}</span>`);
+        }
+      }
+    }
+    return { hasDiff: true, addedCount, deletedCount, html: htmlParts.join("") };
+  }
 
-  newChanged.forEach((line) => {
-    htmlParts.push(`<span class="diff-line-add">+ ${escapeHtml(line)}</span>`);
-  });
+  // 左右並排 Side-by-Side HTML
+  const rowsHtml = [];
+  for (const h of hunks) {
+    rowsHtml.push(
+      `<tr class="diff-sbs-hunk"><td colspan="4">@@ 舊第 ${h.firstOld} 行 ／ 新第 ${h.firstNew} 行起（刪減 ${h.deleted} 行 ／ 新增 ${h.added} 行）@@</td></tr>`
+    );
+    let i = 0;
+    while (i < h.ops.length) {
+      const op = h.ops[i];
+      if (op.type === "ctx") {
+        const textHtml = escapeHtml(op.text) || "&nbsp;";
+        rowsHtml.push(
+          `<tr>` +
+            `<td class="diff-sbs-ln">${op.oldLineNo}</td>` +
+            `<td class="diff-sbs-cell diff-sbs-cell-left diff-sbs-ctx">${textHtml}</td>` +
+            `<td class="diff-sbs-ln">${op.newLineNo}</td>` +
+            `<td class="diff-sbs-cell diff-sbs-ctx">${textHtml}</td>` +
+            `</tr>`
+        );
+        i++;
+      } else {
+        const dels = [];
+        const adds = [];
+        while (i < h.ops.length && h.ops[i].type !== "ctx") {
+          if (h.ops[i].type === "del") dels.push(h.ops[i]);
+          else adds.push(h.ops[i]);
+          i++;
+        }
+        const pairCount = Math.max(dels.length, adds.length);
+        for (let p = 0; p < pairCount; p++) {
+          const dOp = dels[p];
+          const aOp = adds[p];
+          const leftLn = dOp ? dOp.oldLineNo : "";
+          const leftCls = dOp ? "diff-sbs-del" : "diff-sbs-empty";
+          const leftTxt = dOp ? escapeHtml(dOp.text) || "&nbsp;" : "";
+          const rightLn = aOp ? aOp.newLineNo : "";
+          const rightCls = aOp ? "diff-sbs-add" : "diff-sbs-empty";
+          const rightTxt = aOp ? escapeHtml(aOp.text) || "&nbsp;" : "";
+          rowsHtml.push(
+            `<tr>` +
+              `<td class="diff-sbs-ln">${leftLn}</td>` +
+              `<td class="diff-sbs-cell diff-sbs-cell-left ${leftCls}">${leftTxt}</td>` +
+              `<td class="diff-sbs-ln">${rightLn}</td>` +
+              `<td class="diff-sbs-cell ${rightCls}">${rightTxt}</td>` +
+              `</tr>`
+          );
+        }
+      }
+    }
+  }
 
-  afterCtx.forEach((line) => {
-    htmlParts.push(`<span class="diff-line-ctx">  ${escapeHtml(line)}</span>`);
-  });
+  const tableHtml =
+    `<table class="diff-sbs-table">` +
+    `<thead><tr><th>#</th><th>本機／舊版</th><th>#</th><th>雲端／新版</th></tr></thead>` +
+    `<tbody>${rowsHtml.join("")}</tbody>` +
+    `</table>`;
 
-  return {
-    hasDiff: true,
-    addedCount: newChanged.length,
-    deletedCount: oldChanged.length,
-    html: htmlParts.join("")
-  };
+  return { hasDiff: true, addedCount, deletedCount, html: tableHtml };
 }
 
 // 更新管理端 Diff 視圖（不再只看開頭，直擊最新回合與變更！）

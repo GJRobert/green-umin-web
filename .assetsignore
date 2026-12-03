@@ -1,0 +1,10 @@
+.git
+.gitignore
+.assetsignore
+.wrangler/
+AGENTS.md
+README.md
+schema.sql
+scripts/
+src/
+wrangler.toml

@@ -562,6 +562,77 @@ body {
   display: block;
 }
 
+/* Side-by-Side 左右並排 Diff 表格 */
+.diff-sbs-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.diff-sbs-table th {
+  background-color: #f7fafc;
+  color: #4a5568;
+  font-weight: 600;
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-color);
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+}
+
+.diff-sbs-ln {
+  width: 44px;
+  text-align: right;
+  padding: 2px 6px;
+  color: #a0aec0;
+  user-select: none;
+  vertical-align: top;
+  border-right: 1px solid #edf2f7;
+}
+
+.diff-sbs-cell {
+  width: calc(50% - 44px);
+  padding: 2px 8px;
+  vertical-align: top;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-sbs-cell-left {
+  border-right: 2px solid #cbd5e0;
+}
+
+.diff-sbs-ctx {
+  color: #4a5568;
+}
+
+.diff-sbs-del {
+  background-color: #fff5f5;
+  color: #742a2a;
+}
+
+.diff-sbs-add {
+  background-color: #e6fffa;
+  color: #1d4044;
+}
+
+.diff-sbs-empty {
+  background-color: #f7fafc;
+}
+
+.diff-sbs-hunk td {
+  background-color: #ebf8ff;
+  color: #2b6cb0;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-top: 1px solid #bee3f8;
+  border-bottom: 1px solid #bee3f8;
+}
+
 .admin-actions {
   display: flex;
   align-items: center;

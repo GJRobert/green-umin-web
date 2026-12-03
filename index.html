@@ -5,8 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>綠光與流求 Web 共筆</title>
   <link rel="stylesheet" href="style.css">
-  <!-- Supabase JS Client -->
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- Markdown-it -->
   <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
 </head>
@@ -90,6 +88,7 @@
             <span id="draft-status" class="draft-status">無本機未存草稿</span>
           </div>
           <div class="toolbar-right">
+            <button id="btn-check-cloud" class="btn btn-secondary" title="立即向雲端檢查是否有新進度">🔄 檢查更新</button>
             <button id="btn-new-round" class="btn btn-primary">✍️ 新增回合</button>
           </div>
         </div>
@@ -144,6 +143,7 @@
                   <button id="btn-diff-mode-smart" class="btn btn-sm btn-active">✨ 最新變更比對 (Diff)</button>
                   <button id="btn-diff-mode-rounds" class="btn btn-sm">📌 最新 2 回合全文</button>
                   <button id="btn-diff-mode-tail" class="btn btn-sm">📜 檔案末尾 2000 字</button>
+                  <button id="btn-diff-layout" class="btn btn-sm btn-active" title="切換左右並排或單欄合併顯示">⚖️ 左右並排：開</button>
                 </div>
               </div>
               <div id="diff-summary-bar" class="diff-summary-bar">正在分析雲端最新內容...</div>
@@ -155,7 +155,7 @@
               <button id="btn-download-cloud-md" class="btn btn-secondary">💾 下載最新 .md 檔</button>
               <button id="btn-mark-local-synced" class="btn btn-secondary">✅ 標記本機已同步 (0 Diff)</button>
               <label class="auto-write-label">
-                <input type="checkbox" id="auto-write-toggle"> 收到即時推播時自動寫入本機
+                <input type="checkbox" id="auto-write-toggle"> 偵測到雲端更新時自動寫入本機
               </label>
             </div>
           </div>

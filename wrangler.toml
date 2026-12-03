@@ -1,0 +1,13 @@
+name = "greenumin"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "."
+binding = "ASSETS"
+
+# 部署前請執行 `npx wrangler d1 create greenumin-sync` 並將取得的 database_id 填入下方
+[[d1_databases]]
+binding = "DB"
+database_name = "greenumin-sync"
+database_id = "f54908da-392d-45be-afc6-055a40f2e9d1"
